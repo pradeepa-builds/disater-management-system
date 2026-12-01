@@ -1,4 +1,12 @@
-import { useEffect, useMemo, useState } from "react";
+import {
+  Suspense,
+  lazy,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import {
   Activity,
   Bot,
@@ -17,21 +25,47 @@ import {
   Siren,
   Upload,
   Waves,
-  X,
 } from "lucide-react";
-import { AgentPipelineView } from "./components/AgentPipelineView";
-import { ReportView, buildHtmlDossier } from "./components/ReportView";
-import { RescueDispatchView } from "./components/RescueDispatchView";
 import { RiskBadge } from "./components/RiskBadge";
-import { TacticalMap } from "./components/TacticalMap";
 import { UploadPanel } from "./components/UploadPanel";
 import { DEMO_INCIDENTS } from "./data/demoIncidents";
+import { buildHtmlDossier } from "./utils/reportBuilders";
 import type {
   ActiveTab,
   AgentExecution,
   DisasterAssessment,
   DispatchStatus,
 } from "./types/disaster";
+
+const TacticalMap = lazy(() =>
+  import("./components/TacticalMap").then((m) => ({ default: m.TacticalMap }))
+);
+const AgentPipelineView = lazy(() =>
+  import("./components/AgentPipelineView").then((m) => ({
+    default: m.AgentPipelineView,
+  }))
+);
+const RescueDispatchView = lazy(() =>
+  import("./components/RescueDispatchView").then((m) => ({
+    default: m.RescueDispatchView,
+  }))
+);
+const ReportView = lazy(() =>
+  import("./components/ReportView").then((m) => ({ default: m.ReportView }))
+);
+
+function SectionSkeleton({ heightClass = "h-[360px]", label = "Loading module..." }) {
+  return (
+    <div
+      role="status"
+      aria-live="polite"
+      className={`bg-[#0F1623] border border-slate-800/80 rounded-xl ${heightClass} flex items-center justify-center gap-2.5 text-xs text-slate-400`}
+    >
+      <Loader2 className="w-4 h-4 animate-spin text-blue-400" />
+      <span>{label}</span>
+    </div>
+  );
+}
 
 const INITIAL_LIVE_AGENTS: AgentExecution[] = [
   {
@@ -105,6 +139,14 @@ export default function App() {
   const [liveAgents, setLiveAgents] = useState<AgentExecution[]>(INITIAL_LIVE_AGENTS);
   const [analysisError, setAnalysisError] = useState<string | null>(null);
   const [downloadedFlash, setDownloadedFlash] = useState(false);
+  const [statusAnnouncement, setStatusAnnouncement] = useState("");
+  const abortControllerRef = useRef<AbortController | null>(null);
+
+  useEffect(() => {
+    return () => {
+      abortControllerRef.current?.abort();
+    };
+  }, []);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -142,103 +184,162 @@ export default function App() {
     [activeAssessment]
   );
 
-  const handleUpdateDispatchStatus = (recId: string, nextStatus: DispatchStatus) => {
-    setIncidents((prev) =>
-      prev.map((inc) => {
-        if (inc.id !== activeAssessment.id) return inc;
-        return {
-          ...inc,
-          rescueRecommendations: inc.rescueRecommendations.map((r) =>
-            r.id === recId ? { ...r, dispatchStatus: nextStatus } : r
-          ),
-        };
-      })
+  const handleUpdateDispatchStatus = useCallback(
+    (recId: string, nextStatus: DispatchStatus) => {
+      setIncidents((prev) =>
+        prev.map((inc) => {
+          if (inc.id !== activeAssessment.id) return inc;
+          return {
+            ...inc,
+            rescueRecommendations: inc.rescueRecommendations.map((r) =>
+              r.id === recId ? { ...r, dispatchStatus: nextStatus } : r
+            ),
+          };
+        })
+      );
+      setStatusAnnouncement(`Rescue unit status updated to ${nextStatus}.`);
+    },
+    [activeAssessment.id]
+  );
+
+  const handleDispatchFromMap = useCallback(
+    (recId: string) => {
+      handleUpdateDispatchStatus(recId, "Dispatched");
+    },
+    [handleUpdateDispatchStatus]
+  );
+
+  const handleCancelAnalysis = useCallback(() => {
+    abortControllerRef.current?.abort();
+    abortControllerRef.current = null;
+    setIsAnalyzing(false);
+    setLiveAgents((prev) =>
+      prev.map((a) =>
+        a.status === "running"
+          ? { ...a, status: "idle", summary: "" }
+          : a
+      )
     );
-  };
+    setAnalysisError("Analysis canceled by operator.");
+    setStatusAnnouncement("Disaster assessment canceled.");
+  }, []);
 
-  const handleStartAnalysis = async (payload: {
-    imageBase64: string;
-    mimeType: "image/jpeg" | "image/png";
-    fileName: string;
-    sectorHint: string;
-    previewDataUrl: string;
-    suppliedCoordinates?: { lat: number; lng: number };
-  }) => {
-    setIsAnalyzing(true);
-    setAnalysisError(null);
-    setLiveAgents(INITIAL_LIVE_AGENTS.map((a) => ({ ...a })));
+  const handleStartAnalysis = useCallback(
+    async (payload: {
+      imageBase64: string;
+      mimeType: "image/jpeg" | "image/png";
+      fileName: string;
+      sectorHint: string;
+      previewDataUrl: string;
+      suppliedCoordinates?: { lat: number; lng: number };
+    }) => {
+      abortControllerRef.current?.abort();
+      const controller = new AbortController();
+      abortControllerRef.current = controller;
 
-    try {
-      const response = await fetch("/api/assess-stream", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(payload),
-      });
+      setIsAnalyzing(true);
+      setAnalysisError(null);
+      setLiveAgents(INITIAL_LIVE_AGENTS.map((a) => ({ ...a })));
+      setStatusAnnouncement("Starting 5-agent Gemini disaster assessment.");
 
-      if (!response.ok || !response.body) {
-        throw new Error(`Assessment request failed (HTTP ${response.status}).`);
-      }
+      try {
+        // Send imageBase64 once without duplicating previewDataUrl over the wire
+        const response = await fetch("/api/assess-stream", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          signal: controller.signal,
+          body: JSON.stringify({
+            imageBase64: payload.imageBase64,
+            mimeType: payload.mimeType,
+            fileName: payload.fileName,
+            sectorHint: payload.sectorHint,
+            suppliedCoordinates: payload.suppliedCoordinates,
+          }),
+        });
 
-      const reader = response.body.getReader();
-      const decoder = new TextDecoder();
-      let buffer = "";
-      let currentEvent = "";
+        if (!response.ok || !response.body) {
+          throw new Error(`Assessment request failed (HTTP ${response.status}).`);
+        }
 
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        buffer += decoder.decode(value, { stream: true });
+        const reader = response.body.getReader();
+        const decoder = new TextDecoder();
+        let buffer = "";
+        let currentEvent = "";
 
-        const lines = buffer.split("\n");
-        buffer = lines.pop() || "";
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          buffer += decoder.decode(value, { stream: true });
 
-        for (const rawLine of lines) {
-          const line = rawLine.trimEnd();
-          if (!line) {
-            currentEvent = "";
-            continue;
-          }
-          if (line.startsWith("event:")) {
-            currentEvent = line.slice(6).trim();
-          } else if (line.startsWith("data:")) {
-            const jsonText = line.slice(5).trim();
-            if (!jsonText) continue;
-            const parsed = JSON.parse(jsonText);
+          const lines = buffer.split("\n");
+          buffer = lines.pop() || "";
 
-            if (currentEvent === "agent_update") {
-              const updated = parsed as AgentExecution;
-              setLiveAgents((prev) =>
-                prev.map((a) => (a.id === updated.id ? updated : a))
-              );
-            } else if (currentEvent === "complete") {
-              const created = parsed.assessment as DisasterAssessment;
-              setIncidents((prev) => [created, ...prev]);
-              setActiveId(created.id);
-              setUploadModalOpen(false);
-              setActiveTab("overview");
-            } else if (currentEvent === "error") {
-              throw new Error(parsed.message || "Agent pipeline failed.");
+          for (const rawLine of lines) {
+            const line = rawLine.trimEnd();
+            if (!line) {
+              currentEvent = "";
+              continue;
+            }
+            if (line.startsWith("event:")) {
+              currentEvent = line.slice(6).trim();
+            } else if (line.startsWith("data:")) {
+              const jsonText = line.slice(5).trim();
+              if (!jsonText) continue;
+              const parsed = JSON.parse(jsonText);
+
+              if (currentEvent === "agent_update") {
+                const updated = parsed as AgentExecution;
+                setLiveAgents((prev) =>
+                  prev.map((a) => (a.id === updated.id ? updated : a))
+                );
+              } else if (currentEvent === "complete") {
+                const created = {
+                  ...(parsed.assessment as DisasterAssessment),
+                  imageUrl:
+                    (parsed.assessment as DisasterAssessment).imageUrl ||
+                    payload.previewDataUrl,
+                };
+                setIncidents((prev) => [created, ...prev]);
+                setActiveId(created.id);
+                setUploadModalOpen(false);
+                setActiveTab("overview");
+                setStatusAnnouncement(
+                  `Assessment complete for ${created.title}. Overall ${created.overallRisk} risk.`
+                );
+              } else if (currentEvent === "error") {
+                throw new Error(parsed.message || "Agent pipeline failed.");
+              }
             }
           }
         }
+      } catch (err) {
+        if (err instanceof DOMException && err.name === "AbortError") {
+          return;
+        }
+        setLiveAgents((prev) =>
+          prev.map((a) =>
+            a.status === "running"
+              ? { ...a, status: "error", summary: "Request failed" }
+              : a
+          )
+        );
+        const msg =
+          err instanceof Error
+            ? err.message
+            : "Failed to analyze disaster imagery. Check server logs.";
+        setAnalysisError(msg);
+        setStatusAnnouncement(`Assessment error: ${msg}`);
+      } finally {
+        if (abortControllerRef.current === controller) {
+          abortControllerRef.current = null;
+          setIsAnalyzing(false);
+        }
       }
-    } catch (err: any) {
-      setLiveAgents((prev) =>
-        prev.map((a) =>
-          a.status === "running"
-            ? { ...a, status: "error", summary: "Request failed" }
-            : a
-        )
-      );
-      setAnalysisError(
-        err?.message || "Failed to analyze disaster imagery. Check server logs."
-      );
-    } finally {
-      setIsAnalyzing(false);
-    }
-  };
+    },
+    []
+  );
 
-  const handleRerunActiveImage = async () => {
+  const handleRerunActiveImage = useCallback(async () => {
     if (isAnalyzing) return;
     setAnalysisError(null);
     setUploadModalOpen(true);
@@ -267,12 +368,16 @@ export default function App() {
             ? activeAssessment.centerCoordinates
             : undefined,
       });
-    } catch (err: any) {
-      setAnalysisError(err?.message || "Could not load image for live re-analysis.");
+    } catch (err) {
+      setAnalysisError(
+        err instanceof Error
+          ? err.message
+          : "Could not load image for live re-analysis."
+      );
     }
-  };
+  }, [isAnalyzing, activeAssessment, handleStartAnalysis]);
 
-  const handleQuickDownloadReport = () => {
+  const handleQuickDownloadReport = useCallback(() => {
     const html = buildHtmlDossier(activeAssessment);
     const blob = new Blob([html], { type: "text/html;charset=utf-8" });
     const url = URL.createObjectURL(blob);
@@ -284,8 +389,9 @@ export default function App() {
     document.body.removeChild(a);
     URL.revokeObjectURL(url);
     setDownloadedFlash(true);
+    setStatusAnnouncement("Disaster assessment HTML report downloaded.");
     setTimeout(() => setDownloadedFlash(false), 2000);
-  };
+  }, [activeAssessment]);
 
   const activeNavLabel =
     NAV_ITEMS.find((n) => n.id === activeTab)?.label || "Command Overview";
@@ -332,7 +438,7 @@ export default function App() {
                 <span>{item.label}</span>
               </span>
               {item.id === "agents" && (
-                <span className="font-mono tabular-nums text-[11px] text-slate-500">
+                <span className="font-mono tabular-nums text-[11px] text-slate-400">
                   5
                 </span>
               )}
@@ -452,8 +558,17 @@ export default function App() {
 
   return (
     <div className="min-h-screen flex bg-[#080C14] text-slate-100">
+      <a
+        href="#main-content"
+        className="sr-only focus:not-sr-only focus:fixed focus:top-3 focus:left-3 focus:z-[60] focus:px-4 focus:py-2 focus:rounded-lg focus:bg-blue-600 focus:text-white focus:text-xs focus:font-medium"
+      >
+        Skip to main content
+      </a>
+      <div className="sr-only" aria-live="polite" role="status">
+        {statusAnnouncement}
+      </div>
       {/* Desktop Sidebar */}
-      <aside className="hidden lg:block w-64 shrink-0 sticky top-0 h-screen">
+      <aside className="hidden lg:block w-64 shrink-0 sticky top-0 h-screen" aria-label="Command Sidebar">
         {sidebarContent}
       </aside>
 
@@ -547,7 +662,7 @@ export default function App() {
         </header>
 
         {/* Main Viewport */}
-        <main className="flex-1 px-5 lg:px-8 py-6">
+        <main id="main-content" className="flex-1 px-5 lg:px-8 py-6">
           <div className="max-w-[1320px] mx-auto space-y-6">
             {activeTab === "overview" && (
               <>
@@ -559,11 +674,12 @@ export default function App() {
                         src={activeAssessment.imageUrl}
                         alt={activeAssessment.title}
                         referrerPolicy="no-referrer"
+                        decoding="async"
                         className="w-full h-full max-h-[390px] object-cover"
                       />
                     ) : (
                       <div className="w-full h-full min-h-[300px] flex flex-col items-center justify-center bg-gradient-to-br from-slate-900 to-slate-950 text-slate-400">
-                        <Layers className="w-8 h-8 mb-2 text-slate-500" />
+                        <Layers className="w-8 h-8 mb-2 text-slate-400" />
                         <span className="text-xs">{activeAssessment.title}</span>
                       </div>
                     )}
@@ -659,6 +775,7 @@ export default function App() {
                     liveAgents={liveAgents}
                     errorMessage={analysisError}
                     onStartAnalysis={handleStartAnalysis}
+                    onCancelAnalysis={handleCancelAnalysis}
                   />
                 </section>
 
@@ -725,7 +842,14 @@ export default function App() {
                               </span>
                             </div>
 
-                            <div className="w-full h-1.5 rounded-full bg-slate-800 overflow-hidden">
+                            <div
+                              role="progressbar"
+                              aria-label={`${title} severity score`}
+                              aria-valuenow={domain.severityScore}
+                              aria-valuemin={0}
+                              aria-valuemax={100}
+                              className="w-full h-1.5 rounded-full bg-slate-800 overflow-hidden"
+                            >
                               <div
                                 className={`h-full rounded-full ${barColor}`}
                                 style={{ width: `${domain.severityScore}%` }}
@@ -735,7 +859,7 @@ export default function App() {
                             <div className="grid grid-cols-3 gap-2 pt-2 border-t border-slate-800/70">
                               {domain.metrics.map((m, i) => (
                                 <div key={i}>
-                                  <div className="text-[11px] text-slate-500 truncate">
+                                  <div className="text-[11px] text-slate-400 truncate">
                                     {m.label}
                                   </div>
                                   <div className="text-xs font-medium font-mono tabular-nums text-slate-200 mt-0.5 truncate">
@@ -814,13 +938,20 @@ export default function App() {
                     </button>
                   </div>
 
-                  <TacticalMap
-                    assessment={activeAssessment}
-                    compact
-                    onDispatchFromMap={(recId) =>
-                      handleUpdateDispatchStatus(recId, "Dispatched")
+                  <Suspense
+                    fallback={
+                      <SectionSkeleton
+                        heightClass="h-[400px]"
+                        label="Loading OpenStreetMap Tactical View..."
+                      />
                     }
-                  />
+                  >
+                    <TacticalMap
+                      assessment={activeAssessment}
+                      compact
+                      onDispatchFromMap={handleDispatchFromMap}
+                    />
+                  </Suspense>
                 </section>
 
                 {/* Rescue Recommendations Quick List */}
@@ -890,33 +1021,54 @@ export default function App() {
             )}
 
             {activeTab === "agents" && (
-              <AgentPipelineView
-                agents={activeAssessment.agents}
-                isAnalyzing={isAnalyzing}
-                onRerunActiveImage={handleRerunActiveImage}
-                incidentTitle={activeAssessment.title}
-                isDemo={activeAssessment.isDemo}
-              />
+              <Suspense
+                fallback={<SectionSkeleton label="Loading 5-Agent Pipeline..." />}
+              >
+                <AgentPipelineView
+                  agents={activeAssessment.agents}
+                  isAnalyzing={isAnalyzing}
+                  onRerunActiveImage={handleRerunActiveImage}
+                  incidentTitle={activeAssessment.title}
+                  isDemo={activeAssessment.isDemo}
+                />
+              </Suspense>
             )}
 
             {activeTab === "map" && (
-              <TacticalMap
-                assessment={activeAssessment}
-                onDispatchFromMap={(recId) =>
-                  handleUpdateDispatchStatus(recId, "Dispatched")
+              <Suspense
+                fallback={
+                  <SectionSkeleton
+                    heightClass="h-[520px]"
+                    label="Loading OpenStreetMap Tactical View..."
+                  />
                 }
-              />
+              >
+                <TacticalMap
+                  assessment={activeAssessment}
+                  onDispatchFromMap={handleDispatchFromMap}
+                />
+              </Suspense>
             )}
 
             {activeTab === "dispatch" && (
-              <RescueDispatchView
-                recommendations={activeAssessment.rescueRecommendations}
-                onUpdateStatus={handleUpdateDispatchStatus}
-                incidentTitle={activeAssessment.title}
-              />
+              <Suspense
+                fallback={<SectionSkeleton label="Loading Rescue Dispatch Console..." />}
+              >
+                <RescueDispatchView
+                  recommendations={activeAssessment.rescueRecommendations}
+                  onUpdateStatus={handleUpdateDispatchStatus}
+                  incidentTitle={activeAssessment.title}
+                />
+              </Suspense>
             )}
 
-            {activeTab === "report" && <ReportView assessment={activeAssessment} />}
+            {activeTab === "report" && (
+              <Suspense
+                fallback={<SectionSkeleton label="Loading Assessment Report..." />}
+              >
+                <ReportView assessment={activeAssessment} />
+              </Suspense>
+            )}
           </div>
         </main>
       </div>
@@ -935,6 +1087,7 @@ export default function App() {
             liveAgents={liveAgents}
             errorMessage={analysisError}
             onStartAnalysis={handleStartAnalysis}
+            onCancelAnalysis={handleCancelAnalysis}
             onClose={() => {
               if (!isAnalyzing) setUploadModalOpen(false);
             }}

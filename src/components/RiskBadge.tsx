@@ -1,3 +1,4 @@
+import { memo } from "react";
 import { AlertTriangle, CheckCircle2, ShieldAlert } from "lucide-react";
 import type { RiskLevel } from "../types/disaster";
 
@@ -7,7 +8,11 @@ interface RiskBadgeProps {
   size?: "sm" | "md";
 }
 
-export function RiskBadge({ level, suffix = "Risk", size = "sm" }: RiskBadgeProps) {
+export const RiskBadge = memo(function RiskBadge({
+  level,
+  suffix = "Risk",
+  size = "sm",
+}: RiskBadgeProps) {
   const styles: Record<RiskLevel, string> = {
     High: "bg-red-500/12 text-red-400 border-red-500/35",
     Medium: "bg-amber-500/12 text-amber-400 border-amber-500/35",
@@ -34,4 +39,4 @@ export function RiskBadge({ level, suffix = "Risk", size = "sm" }: RiskBadgeProp
       <span>{suffix ? `${level} ${suffix}` : level}</span>
     </span>
   );
-}
+});

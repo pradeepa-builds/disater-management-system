@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { memo, useState } from "react";
 import {
   Bot,
   Compass,
@@ -27,7 +27,7 @@ const AGENT_ICONS: Record<AgentId, typeof Eye> = {
   emergency_response: Siren,
 };
 
-export function AgentPipelineView({
+export const AgentPipelineView = memo(function AgentPipelineView({
   agents,
   isAnalyzing,
   onRerunActiveImage,
@@ -70,7 +70,11 @@ export function AgentPipelineView({
       </div>
 
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
-        <div className="lg:col-span-5 space-y-2.5">
+        <div
+          className="lg:col-span-5 space-y-2.5"
+          role="tablist"
+          aria-label="Coordinated AI Agents"
+        >
           {agents.map((agent) => {
             const Icon = AGENT_ICONS[agent.id] || Bot;
             const isSelected = selectedAgent?.id === agent.id;
@@ -78,6 +82,8 @@ export function AgentPipelineView({
               <button
                 key={agent.id}
                 type="button"
+                role="tab"
+                aria-selected={isSelected}
                 onClick={() => setSelectedId(agent.id)}
                 className={`w-full text-left p-4 rounded-xl border transition-colors ${
                   isSelected
@@ -98,7 +104,7 @@ export function AgentPipelineView({
                     </div>
                     <div>
                       <div className="flex items-center gap-2">
-                        <span className="text-xs font-mono tabular-nums text-slate-500">
+                        <span className="text-xs font-mono tabular-nums text-slate-400">
                           0{agent.order}
                         </span>
                         <h3 className="text-sm font-semibold text-slate-100">
@@ -117,7 +123,7 @@ export function AgentPipelineView({
                           ? "text-blue-400"
                           : agent.status === "error"
                           ? "text-red-400"
-                          : "text-slate-500"
+                          : "text-slate-400"
                       }`}
                     >
                       {agent.status === "completed"
@@ -129,7 +135,7 @@ export function AgentPipelineView({
                         : "Queued"}
                     </span>
                     {agent.durationMs ? (
-                      <div className="text-[11px] font-mono tabular-nums text-slate-500 mt-0.5">
+                      <div className="text-[11px] font-mono tabular-nums text-slate-400 mt-0.5">
                         {(agent.durationMs / 1000).toFixed(2)}s
                       </div>
                     ) : null}
@@ -140,7 +146,7 @@ export function AgentPipelineView({
           })}
         </div>
 
-        <div className="lg:col-span-7">
+        <div className="lg:col-span-7" role="tabpanel" aria-label={selectedAgent?.name}>
           {selectedAgent && (
             <div className="bg-[#0F1623] border border-slate-800/80 rounded-xl p-6 space-y-6 h-full">
               <div className="flex flex-wrap items-start justify-between gap-4 pb-4 border-b border-slate-800/80">
@@ -154,7 +160,7 @@ export function AgentPipelineView({
                 </div>
                 <div className="flex items-center gap-4 text-xs">
                   <div>
-                    <div className="text-slate-500">Confidence</div>
+                    <div className="text-slate-400">Confidence</div>
                     <div className="font-mono tabular-nums text-sm font-semibold text-slate-100">
                       {selectedAgent.confidence > 0
                         ? `${selectedAgent.confidence}%`
@@ -163,7 +169,7 @@ export function AgentPipelineView({
                   </div>
                   <div className="h-7 w-px bg-slate-800" />
                   <div>
-                    <div className="text-slate-500">Execution Time</div>
+                    <div className="text-slate-400">Execution Time</div>
                     <div className="font-mono tabular-nums text-sm font-semibold text-slate-100">
                       {selectedAgent.durationMs
                         ? `${(selectedAgent.durationMs / 1000).toFixed(2)}s`
@@ -201,7 +207,7 @@ export function AgentPipelineView({
                     ))}
                   </ul>
                 ) : (
-                  <p className="text-xs text-slate-500">
+                  <p className="text-xs text-slate-400">
                     Findings will populate once this agent finishes execution.
                   </p>
                 )}
@@ -212,4 +218,4 @@ export function AgentPipelineView({
       </div>
     </div>
   );
-}
+});

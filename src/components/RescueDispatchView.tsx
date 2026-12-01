@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { memo, useMemo, useState } from "react";
 import {
   CheckCircle2,
   Clock,
@@ -30,7 +30,7 @@ const ACTION_LABEL: Record<DispatchStatus, string> = {
   Completed: "Completed",
 };
 
-export function RescueDispatchView({
+export const RescueDispatchView = memo(function RescueDispatchView({
   recommendations,
   onUpdateStatus,
   incidentTitle,
@@ -79,14 +79,14 @@ export function RescueDispatchView({
 
         <div className="flex flex-wrap items-center gap-3">
           <div className="relative">
-            <Search className="w-3.5 h-3.5 text-slate-500 absolute left-3 top-1/2 -translate-y-1/2" />
+            <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" aria-hidden="true" />
             <input
               type="text"
               aria-label="Filter rescue directives by sector or unit"
               value={query}
               onChange={(e) => setQuery(e.target.value)}
               placeholder="Filter sector or unit..."
-              className="pl-8 pr-3 py-1.5 text-xs rounded-lg bg-[#0F1623] border border-slate-800 text-slate-200 placeholder:text-slate-500 focus:outline-none focus:border-blue-500"
+              className="pl-8 pr-3 py-1.5 text-xs rounded-lg bg-[#0F1623] border border-slate-800 text-slate-200 placeholder:text-slate-400 focus:outline-none focus:border-blue-500"
             />
           </div>
 
@@ -224,4 +224,4 @@ export function RescueDispatchView({
       )}
     </div>
   );
-}
+});

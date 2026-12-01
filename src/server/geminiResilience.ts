@@ -1,10 +1,18 @@
-import { GoogleGenAI, ThinkingLevel } from "@google/genai";
+import { createHash } from "crypto";
+import {
+  GoogleGenAI,
+  ThinkingLevel,
+  type ContentListUnion,
+  type GenerateContentConfig,
+  type GenerateContentParameters,
+} from "@google/genai";
 import type { RiskLevel } from "../types/disaster.js";
 
 export const PRIMARY_MODEL = "gemini-3.1-flash-lite";
 export const FALLBACK_MODELS = ["gemini-2.5-flash", "gemini-4-hydrogen"] as const;
 export const MODEL_CHAIN = [PRIMARY_MODEL, ...FALLBACK_MODELS] as const;
 export const PER_CALL_TIMEOUT_MS = 25000;
+export const MAX_BASE64_LENGTH = 24 * 1024 * 1024;
 
 export function getAiClient(): GoogleGenAI {
   const apiKey = process.env.GEMINI_API_KEY;
@@ -23,11 +31,26 @@ export function getAiClient(): GoogleGenAI {
   });
 }
 
+export function toErrorMessage(err: unknown): string {
+  if (err instanceof Error) return err.message;
+  if (typeof err === "string") return err;
+  if (err && typeof err === "object" && "message" in err) {
+    return String((err as { message: unknown }).message);
+  }
+  return String(err ?? "Unknown server error");
+}
+
 export function getErrorStatus(err: unknown): number | undefined {
-  const anyErr = err as any;
-  const rawStatus = anyErr?.status ?? anyErr?.code ?? anyErr?.error?.code;
-  if (typeof rawStatus === "number") return rawStatus;
-  const msg = String(anyErr?.message || err || "");
+  if (err && typeof err === "object") {
+    const rec = err as {
+      status?: unknown;
+      code?: unknown;
+      error?: { code?: unknown };
+    };
+    const rawStatus = rec.status ?? rec.code ?? rec.error?.code;
+    if (typeof rawStatus === "number") return rawStatus;
+  }
+  const msg = toErrorMessage(err);
   if (msg.includes("503") || msg.includes("UNAVAILABLE")) return 503;
   if (msg.includes("429") || msg.includes("RESOURCE_EXHAUSTED")) return 429;
   if (msg.includes("404") || msg.includes("NOT_FOUND")) return 404;
@@ -40,7 +63,7 @@ export function getErrorStatus(err: unknown): number | undefined {
 
 export function isRetryableError(err: unknown): boolean {
   const status = getErrorStatus(err);
-  const msg = String((err as any)?.message || err || "").toLowerCase();
+  const msg = toErrorMessage(err).toLowerCase();
   if (status === 400 || status === 401 || status === 403) return false;
   return (
     status === 503 ||
@@ -66,9 +89,9 @@ export function isFallbackTriggerError(err: unknown): boolean {
 
 export function buildModelConfig(
   model: string,
-  baseConfig: Record<string, unknown>
-): Record<string, unknown> {
-  const config = { ...baseConfig };
+  baseConfig: GenerateContentConfig
+): GenerateContentConfig {
+  const config: GenerateContentConfig = { ...baseConfig };
   if (model.startsWith("gemini-4")) {
     config.thinkingConfig = { thinkingLevel: ThinkingLevel.LOW };
   } else if (model.startsWith("gemini-3")) {
@@ -108,25 +131,42 @@ export interface ResilienceOptions {
   timeoutMs?: number;
 }
 
+export interface GeminiLikeClient {
+  models: {
+    generateContent: (
+      req: GenerateContentParameters
+    ) => Promise<{ text?: string }>;
+  };
+}
+
+function promoteHealthyModel(sessionModels: string[], healthyModel: string): void {
+  const currentIdx = sessionModels.indexOf(healthyModel);
+  if (currentIdx > 0) {
+    sessionModels.splice(currentIdx, 1);
+    sessionModels.unshift(healthyModel);
+  }
+}
+
 export async function generateWithResilience(
-  ai: { models: { generateContent: (req: any) => Promise<any> } },
+  ai: GeminiLikeClient,
   agentLabel: string,
   params: {
-    contents: any;
-    config: Record<string, unknown>;
+    contents: ContentListUnion;
+    config: GenerateContentConfig;
   },
   options: ResilienceOptions = {}
 ) {
   const sessionModels = options.sessionModels ?? [...MODEL_CHAIN];
   const baseBackoffMs = options.baseBackoffMs ?? 1000;
   const sleep =
-    options.sleep ?? ((ms: number) => new Promise((r) => setTimeout(r, ms)));
+    options.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
   const timeoutMs = options.timeoutMs ?? PER_CALL_TIMEOUT_MS;
 
   let lastError: unknown;
+  const orderedSnapshot = [...sessionModels];
 
-  for (let modelIdx = 0; modelIdx < sessionModels.length; modelIdx++) {
-    const model = sessionModels[modelIdx];
+  for (let modelIdx = 0; modelIdx < orderedSnapshot.length; modelIdx++) {
+    const model = orderedSnapshot[modelIdx];
     const maxAttempts = modelIdx === 0 ? 3 : 2;
 
     for (let attempt = 0; attempt < maxAttempts; attempt++) {
@@ -142,14 +182,13 @@ export async function generateWithResilience(
           `${agentLabel} (${model})`
         );
         if (modelIdx > 0) {
-          sessionModels.splice(modelIdx, 1);
-          sessionModels.unshift(model);
+          promoteHealthyModel(sessionModels, model);
         }
         return { response, model };
       } catch (err) {
         lastError = err;
         const status = getErrorStatus(err);
-        const msg = String((err as any)?.message || err);
+        const msg = toErrorMessage(err);
 
         if (status === 400 || status === 401 || status === 403) {
           throw err;
@@ -169,9 +208,9 @@ export async function generateWithResilience(
           continue;
         }
 
-        if (modelIdx + 1 < sessionModels.length && isFallbackTriggerError(err)) {
+        if (modelIdx + 1 < orderedSnapshot.length && isFallbackTriggerError(err)) {
           console.warn(
-            `[${agentLabel}] ${model} exhausted (${status ?? "error"}). Switching to fallback model ${sessionModels[modelIdx + 1]}...`
+            `[${agentLabel}] ${model} exhausted (${status ?? "error"}). Switching to fallback model ${orderedSnapshot[modelIdx + 1]}...`
           );
           break;
         }
@@ -209,7 +248,7 @@ export function normalizeRisk(value: string): RiskLevel {
 
 export function formatErrorForClient(err: unknown): string {
   const status = getErrorStatus(err);
-  const msg = String((err as any)?.message || err || "Unknown server error");
+  const msg = toErrorMessage(err);
   if (status === 400 || msg.includes("API_KEY_INVALID")) {
     return "Gemini API rejected the request or API key. Check your key in Settings > Secrets.";
   }
@@ -231,6 +270,39 @@ export function formatErrorForClient(err: unknown): string {
   return `Gemini analysis failed: ${msg}`;
 }
 
+export function hasValidImageMagicBytes(
+  cleanBase64: string,
+  mimeType: "image/jpeg" | "image/png"
+): boolean {
+  try {
+    const header = Buffer.from(cleanBase64.slice(0, 24), "base64");
+    if (mimeType === "image/jpeg") {
+      return header.length >= 3 && header[0] === 0xff && header[1] === 0xd8 && header[2] === 0xff;
+    }
+    return (
+      header.length >= 8 &&
+      header[0] === 0x89 &&
+      header[1] === 0x50 &&
+      header[2] === 0x4e &&
+      header[3] === 0x47 &&
+      header[4] === 0x0d &&
+      header[5] === 0x0a &&
+      header[6] === 0x1a &&
+      header[7] === 0x0a
+    );
+  } catch {
+    return false;
+  }
+}
+
+export function sanitizeTextField(value: unknown, maxLength: number): string {
+  if (typeof value !== "string") return "";
+  return value
+    .replace(/[\u0000-\u001F\u007F<>]/g, "")
+    .trim()
+    .slice(0, maxLength);
+}
+
 export interface ValidatedAssessmentInput {
   cleanBase64: string;
   mimeType: "image/jpeg" | "image/png";
@@ -242,7 +314,7 @@ export interface ValidatedAssessmentInput {
 
 export function validateAssessmentInput(body: unknown): ValidatedAssessmentInput {
   const raw = (body ?? {}) as Record<string, unknown>;
-  const imageBase64 = typeof raw.imageBase64 === "string" ? raw.imageBase64 : "";
+  const imageBase64 = typeof raw.imageBase64 === "string" ? raw.imageBase64.trim() : "";
   const mimeType = typeof raw.mimeType === "string" ? raw.mimeType : "";
 
   if (!imageBase64 || !mimeType) {
@@ -253,19 +325,26 @@ export function validateAssessmentInput(body: unknown): ValidatedAssessmentInput
     throw new Error("Only JPG and PNG disaster imagery are supported.");
   }
 
-  const cleanBase64 = imageBase64.includes(",")
-    ? imageBase64.split(",")[1]
-    : imageBase64;
+  const cleanBase64 = (
+    imageBase64.includes(",") ? imageBase64.split(",")[1] : imageBase64
+  ).replace(/\s+/g, "");
 
-  if (!cleanBase64 || cleanBase64.length > 24 * 1024 * 1024) {
+  if (!cleanBase64 || cleanBase64.length > MAX_BASE64_LENGTH) {
     throw new Error("Disaster image payload is empty or exceeds maximum size.");
   }
 
-  const rawFileName = typeof raw.fileName === "string" ? raw.fileName.trim() : "";
-  const fileName = rawFileName.slice(0, 120).replace(/[<>]/g, "");
+  if (!/^[A-Za-z0-9+/=]+$/.test(cleanBase64)) {
+    throw new Error("Disaster image payload contains invalid base64 encoding.");
+  }
 
-  const rawHint = typeof raw.sectorHint === "string" ? raw.sectorHint.trim() : "";
-  const sectorHint = rawHint.slice(0, 240);
+  if (!hasValidImageMagicBytes(cleanBase64, mimeType)) {
+    throw new Error(
+      "Uploaded file contents do not match a valid JPG or PNG image signature."
+    );
+  }
+
+  const fileName = sanitizeTextField(raw.fileName, 120);
+  const sectorHint = sanitizeTextField(raw.sectorHint, 240);
 
   const rawPreview = typeof raw.previewDataUrl === "string" ? raw.previewDataUrl.trim() : "";
   const safePreviewDataUrl = /^data:image\/(jpeg|png);base64,[A-Za-z0-9+/=]+$/.test(
@@ -303,4 +382,20 @@ export function validateAssessmentInput(body: unknown): ValidatedAssessmentInput
     safePreviewDataUrl,
     suppliedCoordinates,
   };
+}
+
+export function buildAssessmentCacheKey(input: ValidatedAssessmentInput): string {
+  return createHash("sha256")
+    .update(input.mimeType)
+    .update("\0")
+    .update(input.cleanBase64)
+    .update("\0")
+    .update(input.sectorHint)
+    .update("\0")
+    .update(
+      input.suppliedCoordinates
+        ? `${input.suppliedCoordinates.lat.toFixed(5)},${input.suppliedCoordinates.lng.toFixed(5)}`
+        : ""
+    )
+    .digest("hex");
 }

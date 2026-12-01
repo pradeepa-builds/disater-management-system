@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { memo, useEffect, useMemo, useRef, useState } from "react";
 import L from "leaflet";
 import {
   Circle,
@@ -125,6 +125,8 @@ function MapController({
   containerEl: HTMLDivElement | null;
 }) {
   const map = useMap();
+  const latestAssessmentRef = useRef(assessment);
+  latestAssessmentRef.current = assessment;
 
   useEffect(() => {
     onMapReady(map);
@@ -133,11 +135,11 @@ function MapController({
   useEffect(() => {
     const timer = setTimeout(() => {
       map.invalidateSize();
-      const bounds = computeAssessmentBounds(assessment);
+      const bounds = computeAssessmentBounds(latestAssessmentRef.current);
       map.fitBounds(bounds, { padding: [44, 44], maxZoom: 15, animate: true });
     }, 60);
     return () => clearTimeout(timer);
-  }, [map, assessment.id, assessment.analyzedAt, assessment]);
+  }, [map, assessment.id, assessment.analyzedAt]);
 
   useEffect(() => {
     if (!containerEl || typeof ResizeObserver === "undefined") return;
@@ -156,7 +158,7 @@ function MapController({
   return null;
 }
 
-export function TacticalMap({
+export const TacticalMap = memo(function TacticalMap({
   assessment,
   compact = false,
   onDispatchFromMap,
@@ -194,6 +196,24 @@ export function TacticalMap({
     if (!showCentres && filter !== "centres") return [];
     return assessment.emergencyCentres;
   }, [assessment.emergencyCentres, showCentres, filter]);
+
+  const centreIconMap = useMemo(() => {
+    const map = new Map<string, L.DivIcon>();
+    for (const c of visibleCentres) {
+      const isSelected = selected?.kind === "centre" && selected.item.id === c.id;
+      map.set(c.id, createCentreDivIcon(c, isSelected));
+    }
+    return map;
+  }, [visibleCentres, selected]);
+
+  const locationIconMap = useMemo(() => {
+    const map = new Map<string, L.DivIcon>();
+    for (const loc of visibleLocations) {
+      const isSelected = selected?.kind === "location" && selected.item.id === loc.id;
+      map.set(loc.id, createLocationDivIcon(loc, isSelected));
+    }
+    return map;
+  }, [visibleLocations, selected]);
 
   const linkedRecommendations: RescueRecommendation[] = useMemo(() => {
     if (!selected) return [];
@@ -378,13 +398,11 @@ export function TacticalMap({
 
             {/* Blue Emergency Centre Markers */}
             {visibleCentres.map((centre) => {
-              const isSelected =
-                selected?.kind === "centre" && selected.item.id === centre.id;
               return (
                 <Marker
                   key={centre.id}
                   position={[centre.lat, centre.lng]}
-                  icon={createCentreDivIcon(centre, isSelected)}
+                  icon={centreIconMap.get(centre.id)}
                   eventHandlers={{
                     click: () => setSelected({ kind: "centre", item: centre }),
                   }}
@@ -415,8 +433,6 @@ export function TacticalMap({
 
             {/* Red / Orange / Green Affected Location Markers */}
             {visibleLocations.map((loc) => {
-              const isSelected =
-                selected?.kind === "location" && selected.item.id === loc.id;
               const textColor =
                 loc.riskLevel === "High"
                   ? "text-red-400"
@@ -428,7 +444,7 @@ export function TacticalMap({
                 <Marker
                   key={loc.id}
                   position={[loc.lat, loc.lng]}
-                  icon={createLocationDivIcon(loc, isSelected)}
+                  icon={locationIconMap.get(loc.id)}
                   eventHandlers={{
                     click: () => setSelected({ kind: "location", item: loc }),
                   }}
@@ -596,25 +612,25 @@ export function TacticalMap({
 
                   <div className="grid grid-cols-2 gap-3 pt-2 border-t border-slate-800/80 text-xs">
                     <div>
-                      <div className="text-slate-500">Hazard Type</div>
+                      <div className="text-slate-400">Hazard Type</div>
                       <div className="text-slate-200 font-medium mt-0.5">
                         {selected.item.hazardType}
                       </div>
                     </div>
                     <div>
-                      <div className="text-slate-500">Road Access</div>
+                      <div className="text-slate-400">Road Access</div>
                       <div className="text-slate-200 font-medium mt-0.5">
                         {selected.item.accessStatus}
                       </div>
                     </div>
                     <div>
-                      <div className="text-slate-500">Est. Affected</div>
+                      <div className="text-slate-400">Est. Affected</div>
                       <div className="text-slate-200 font-mono tabular-nums font-medium mt-0.5">
                         ~{selected.item.estimatedAffected} Persons
                       </div>
                     </div>
                     <div>
-                      <div className="text-slate-500">{coordSourceLabel}</div>
+                      <div className="text-slate-400">{coordSourceLabel}</div>
                       <div className="text-slate-200 font-mono tabular-nums mt-0.5">
                         {selected.item.lat.toFixed(4)}, {selected.item.lng.toFixed(4)}
                       </div>
@@ -639,19 +655,19 @@ export function TacticalMap({
 
                   <div className="grid grid-cols-2 gap-3 pt-2 border-t border-slate-800/80 text-xs">
                     <div>
-                      <div className="text-slate-500">Available Units</div>
+                      <div className="text-slate-400">Available Units</div>
                       <div className="text-slate-200 font-mono tabular-nums font-medium mt-0.5">
                         {selected.item.availableUnits} Ready
                       </div>
                     </div>
                     <div>
-                      <div className="text-slate-500">Distance to Core</div>
+                      <div className="text-slate-400">Distance to Core</div>
                       <div className="text-slate-200 font-mono tabular-nums font-medium mt-0.5">
                         {selected.item.distanceKm}
                       </div>
                     </div>
                     <div className="col-span-2">
-                      <div className="text-slate-500">{coordSourceLabel}</div>
+                      <div className="text-slate-400">{coordSourceLabel}</div>
                       <div className="text-slate-200 font-mono tabular-nums mt-0.5">
                         {selected.item.lat.toFixed(4)}, {selected.item.lng.toFixed(4)}
                       </div>
@@ -659,7 +675,7 @@ export function TacticalMap({
                   </div>
 
                   <div className="pt-2 border-t border-slate-800/80">
-                    <div className="text-xs text-slate-500 mb-2">Capabilities</div>
+                    <div className="text-xs text-slate-400 mb-2">Capabilities</div>
                     <ul className="space-y-1 text-xs text-slate-300">
                       {selected.item.capabilities.map((cap, idx) => (
                         <li key={idx} className="flex items-center gap-2">
@@ -711,11 +727,11 @@ export function TacticalMap({
             </div>
           ) : (
             <div className="flex flex-col items-center justify-center text-center py-12 text-slate-400">
-              <MapPin className="w-6 h-6 text-slate-500 mb-2" />
+              <MapPin className="w-6 h-6 text-slate-400 mb-2" />
               <p className="text-sm font-medium text-slate-300">
                 Select a Location or Centre
               </p>
-              <p className="text-xs text-slate-500 mt-1">
+              <p className="text-xs text-slate-400 mt-1">
                 Click any marker on the OpenStreetMap to inspect risk classification and dispatch routes.
               </p>
             </div>
@@ -724,7 +740,7 @@ export function TacticalMap({
           {/* Quick Marker Jump Lists */}
           <div className="pt-4 mt-4 border-t border-slate-800/80 space-y-3">
             <div>
-              <div className="text-[11px] text-slate-500 mb-1.5">
+              <div className="text-[11px] text-slate-400 mb-1.5">
                 Affected Locations ({assessment.affectedLocations.length})
               </div>
               <div className="grid grid-cols-2 gap-1.5">
@@ -750,7 +766,7 @@ export function TacticalMap({
             </div>
 
             <div>
-              <div className="text-[11px] text-slate-500 mb-1.5">
+              <div className="text-[11px] text-slate-400 mb-1.5">
                 Emergency Centres ({assessment.emergencyCentres.length})
               </div>
               <div className="grid grid-cols-2 gap-1.5">
@@ -779,4 +795,4 @@ export function TacticalMap({
       </div>
     </div>
   );
-}
+});
