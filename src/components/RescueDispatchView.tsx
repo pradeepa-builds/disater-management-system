@@ -82,6 +82,7 @@ export function RescueDispatchView({
             <Search className="w-3.5 h-3.5 text-slate-500 absolute left-3 top-1/2 -translate-y-1/2" />
             <input
               type="text"
+              aria-label="Filter rescue directives by sector or unit"
               value={query}
               onChange={(e) => setQuery(e.target.value)}
               placeholder="Filter sector or unit..."
@@ -94,6 +95,7 @@ export function RescueDispatchView({
               <button
                 key={tier}
                 type="button"
+                aria-pressed={priorityFilter === tier}
                 onClick={() => setPriorityFilter(tier)}
                 className={`px-2.5 py-1 text-xs font-medium rounded transition-colors whitespace-nowrap shrink-0 ${
                   priorityFilter === tier

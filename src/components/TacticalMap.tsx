@@ -277,6 +277,7 @@ export function TacticalMap({
             <button
               key={tab.id}
               type="button"
+              aria-pressed={filter === tab.id}
               onClick={() => setFilter(tab.id)}
               className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 ${
                 filter === tab.id
@@ -471,6 +472,7 @@ export function TacticalMap({
             </span>
             <button
               type="button"
+              aria-pressed={showAffectedAreas}
               onClick={() => setShowAffectedAreas((v) => !v)}
               className={`px-2 py-1 rounded transition-colors ${
                 showAffectedAreas
@@ -482,6 +484,7 @@ export function TacticalMap({
             </button>
             <button
               type="button"
+              aria-pressed={showCentres}
               onClick={() => setShowCentres((v) => !v)}
               className={`px-2 py-1 rounded transition-colors ${
                 showCentres
@@ -493,6 +496,7 @@ export function TacticalMap({
             </button>
             <button
               type="button"
+              aria-pressed={showRoutes}
               onClick={() => setShowRoutes((v) => !v)}
               className={`px-2 py-1 rounded transition-colors ${
                 showRoutes
@@ -504,6 +508,7 @@ export function TacticalMap({
             </button>
             <button
               type="button"
+              aria-pressed={darkMapMode}
               onClick={() => setDarkMapMode((v) => !v)}
               className={`px-2 py-1 rounded transition-colors ${
                 darkMapMode

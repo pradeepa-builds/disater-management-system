@@ -4,7 +4,7 @@ import fs from "fs";
 import path from "path";
 import { fileURLToPath } from "url";
 import { createServer as createViteServer } from "vite";
-import { GoogleGenAI, ThinkingLevel, Type } from "@google/genai";
+import { Type } from "@google/genai";
 import type {
   AffectedLocation,
   AgentExecution,
@@ -13,232 +13,32 @@ import type {
   DisasterAssessment,
   EmergencyCentre,
   RescueRecommendation,
-  RiskLevel,
 } from "./src/types/disaster.js";
+import {
+  PRIMARY_MODEL,
+  FALLBACK_MODELS,
+  MODEL_CHAIN,
+  getAiClient,
+  generateWithResilience,
+  parseJsonSafely,
+  clamp,
+  normalizeRisk,
+  formatErrorForClient,
+  validateAssessmentInput,
+} from "./src/server/geminiResilience.js";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const PORT = Number(process.env.PORT) || 3000;
-const PRIMARY_MODEL = "gemini-3.1-flash-lite";
-const FALLBACK_MODELS = ["gemini-2.5-flash", "gemini-4-hydrogen"] as const;
-const MODEL_CHAIN = [PRIMARY_MODEL, ...FALLBACK_MODELS] as const;
-const PER_CALL_TIMEOUT_MS = 25000;
-
-function getAiClient(): GoogleGenAI {
-  const apiKey = process.env.GEMINI_API_KEY;
-  if (!apiKey || apiKey === "MY_GEMINI_API_KEY") {
-    throw new Error(
-      "GEMINI_API_KEY is not configured. Please set a valid Gemini API key in Settings > Secrets."
-    );
-  }
-  return new GoogleGenAI({
-    apiKey,
-    httpOptions: {
-      headers: {
-        "User-Agent": "aistudio-build",
-      },
-    },
-  });
-}
-
-function getErrorStatus(err: unknown): number | undefined {
-  const anyErr = err as any;
-  const rawStatus = anyErr?.status ?? anyErr?.code ?? anyErr?.error?.code;
-  if (typeof rawStatus === "number") return rawStatus;
-  const msg = String(anyErr?.message || err || "");
-  if (msg.includes("503") || msg.includes("UNAVAILABLE")) return 503;
-  if (msg.includes("429") || msg.includes("RESOURCE_EXHAUSTED")) return 429;
-  if (msg.includes("404") || msg.includes("NOT_FOUND")) return 404;
-  if (msg.includes("403") || msg.includes("PERMISSION_DENIED")) return 403;
-  if (msg.includes("400") || msg.includes("API_KEY_INVALID")) return 400;
-  if (msg.includes("500") || msg.includes("INTERNAL")) return 500;
-  if (msg.includes("504") || msg.includes("DEADLINE_EXCEEDED")) return 504;
-  return undefined;
-}
-
-function isRetryableError(err: unknown): boolean {
-  const status = getErrorStatus(err);
-  const msg = String((err as any)?.message || err || "").toLowerCase();
-  if (status === 400 || status === 401 || status === 403) return false;
-  return (
-    status === 503 ||
-    status === 429 ||
-    status === 500 ||
-    status === 502 ||
-    status === 504 ||
-    msg.includes("unavailable") ||
-    msg.includes("high demand") ||
-    msg.includes("overloaded") ||
-    msg.includes("resource_exhausted") ||
-    msg.includes("rate limit") ||
-    msg.includes("timed out") ||
-    msg.includes("fetch failed") ||
-    msg.includes("econnreset")
-  );
-}
-
-function isFallbackTriggerError(err: unknown): boolean {
-  const status = getErrorStatus(err);
-  return isRetryableError(err) || status === 404;
-}
-
-function buildModelConfig(
-  model: string,
-  baseConfig: Record<string, unknown>
-): Record<string, unknown> {
-  const config = { ...baseConfig };
-  if (model.startsWith("gemini-4")) {
-    config.thinkingConfig = { thinkingLevel: ThinkingLevel.LOW };
-  } else if (model.startsWith("gemini-3")) {
-    config.thinkingConfig = { thinkingLevel: ThinkingLevel.MINIMAL };
-  } else {
-    delete config.thinkingConfig;
-  }
-  return config;
-}
-
-async function callWithTimeout<T>(
-  promise: Promise<T>,
-  timeoutMs: number,
-  label: string
-): Promise<T> {
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  try {
-    return await Promise.race([
-      promise,
-      new Promise<never>((_, reject) => {
-        timer = setTimeout(() => {
-          reject(new Error(`504 DEADLINE_EXCEEDED: ${label} timed out after ${timeoutMs}ms`));
-        }, timeoutMs);
-      }),
-    ]);
-  } finally {
-    if (timer) clearTimeout(timer);
-  }
-}
-
-async function generateWithResilience(
-  ai: GoogleGenAI,
-  agentLabel: string,
-  params: {
-    contents: any;
-    config: Record<string, unknown>;
-  },
-  sessionModels: string[] = [...MODEL_CHAIN]
-) {
-  let lastError: unknown;
-
-  for (let modelIdx = 0; modelIdx < sessionModels.length; modelIdx++) {
-    const model = sessionModels[modelIdx];
-    const maxAttempts = modelIdx === 0 ? 3 : 2;
-
-    for (let attempt = 0; attempt < maxAttempts; attempt++) {
-      try {
-        const modelConfig = buildModelConfig(model, params.config);
-        const response = await callWithTimeout(
-          ai.models.generateContent({
-            model,
-            contents: params.contents,
-            config: modelConfig,
-          }),
-          PER_CALL_TIMEOUT_MS,
-          `${agentLabel} (${model})`
-        );
-        if (modelIdx > 0) {
-          // Promote the healthy fallback model for remaining agents in this pipeline
-          sessionModels.splice(modelIdx, 1);
-          sessionModels.unshift(model);
-        }
-        return { response, model };
-      } catch (err) {
-        lastError = err;
-        const status = getErrorStatus(err);
-        const msg = String((err as any)?.message || err);
-
-        // Fail fast on authentication / invalid API key errors
-        if (status === 400 || status === 401 || status === 403) {
-          throw err;
-        }
-
-        const canRetrySameModel =
-          attempt + 1 < maxAttempts && isRetryableError(err);
-
-        if (canRetrySameModel) {
-          const baseDelay = 1000 * Math.pow(2, attempt); // 1s, 2s
-          const jitter = Math.floor(Math.random() * 250);
-          const delayMs = baseDelay + jitter;
-          console.warn(
-            `[${agentLabel}] ${model} failed (${status ?? "error"}: ${msg.slice(0, 120)}). Retrying in ${delayMs}ms (attempt ${attempt + 2}/${maxAttempts})...`
-          );
-          await new Promise((r) => setTimeout(r, delayMs));
-          continue;
-        }
-
-        if (modelIdx + 1 < sessionModels.length && isFallbackTriggerError(err)) {
-          console.warn(
-            `[${agentLabel}] ${model} exhausted (${status ?? "error"}). Switching to fallback model ${sessionModels[modelIdx + 1]}...`
-          );
-          break;
-        }
-
-        throw err;
-      }
-    }
-  }
-
-  throw lastError;
-}
-
-function parseJsonSafely<T>(raw: string | undefined, fallbackLabel: string): T {
-  if (!raw) {
-    throw new Error(`Empty response received from Gemini for ${fallbackLabel}.`);
-  }
-  const trimmed = raw.trim();
-  const cleaned = trimmed
-    .replace(/^```json\s*/i, "")
-    .replace(/^```\s*/i, "")
-    .replace(/\s*```$/i, "");
-  return JSON.parse(cleaned) as T;
-}
-
-function clamp(n: number, min: number, max: number): number {
-  return Math.max(min, Math.min(max, n));
-}
-
-function normalizeRisk(value: string): RiskLevel {
-  const v = (value || "").toLowerCase();
-  if (v.includes("high") || v.includes("critical") || v.includes("severe")) return "High";
-  if (v.includes("med") || v.includes("mod") || v.includes("elevated")) return "Medium";
-  return "Low";
-}
-
-function formatErrorForClient(err: unknown): string {
-  const status = getErrorStatus(err);
-  const msg = String((err as any)?.message || err || "Unknown server error");
-  if (status === 400 || msg.includes("API_KEY_INVALID")) {
-    return "Gemini API rejected the request or API key. Check your key in Settings > Secrets.";
-  }
-  if (status === 403 || msg.includes("PERMISSION_DENIED")) {
-    return "Permission denied by Gemini API. Verify your API key in Settings > Secrets.";
-  }
-  if (status === 503 || msg.includes("UNAVAILABLE")) {
-    return "Gemini AI service is temporarily unavailable (503 UNAVAILABLE) across primary and fallback models after automatic retries. Please retry in a few moments.";
-  }
-  if (status === 429 || msg.includes("RESOURCE_EXHAUSTED")) {
-    return "Gemini API rate limit or quota exceeded (429) across all fallback models. Please wait briefly or check your quota in Settings > Secrets.";
-  }
-  if (status === 504 || msg.includes("DEADLINE_EXCEEDED")) {
-    return "Gemini API timed out across primary and fallback models. Please retry your analysis.";
-  }
-  if (status === 404 || msg.includes("NOT_FOUND")) {
-    return "None of the configured Gemini Flash models were found for your API key. Please check model availability in Google AI Studio.";
-  }
-  return `Gemini analysis failed: ${msg}`;
-}
 
 const app = express();
 app.use(express.json({ limit: "25mb" }));
+app.use((_req, res, next) => {
+  res.setHeader("X-Content-Type-Options", "nosniff");
+  res.setHeader("Referrer-Policy", "no-referrer");
+  next();
+});
 
 app.get("/api/health", (_req, res) => {
   res.json({
@@ -259,48 +59,29 @@ app.post("/api/assess-stream", async (req, res) => {
   };
 
   try {
+    let validatedInput;
+    try {
+      validatedInput = validateAssessmentInput(req.body);
+    } catch (validationErr) {
+      sendEvent("error", {
+        message:
+          validationErr instanceof Error
+            ? validationErr.message
+            : "Invalid disaster assessment request payload.",
+      });
+      res.end();
+      return;
+    }
+
     const {
-      imageBase64,
+      cleanBase64,
       mimeType,
       fileName,
       sectorHint,
-      previewDataUrl,
+      safePreviewDataUrl,
       suppliedCoordinates,
-    } = req.body as {
-      imageBase64?: string;
-      mimeType?: string;
-      fileName?: string;
-      sectorHint?: string;
-      previewDataUrl?: string;
-      suppliedCoordinates?: { lat?: number; lng?: number };
-    };
-
-    const hasSuppliedCoords =
-      suppliedCoordinates &&
-      typeof suppliedCoordinates.lat === "number" &&
-      typeof suppliedCoordinates.lng === "number" &&
-      Number.isFinite(suppliedCoordinates.lat) &&
-      Number.isFinite(suppliedCoordinates.lng) &&
-      suppliedCoordinates.lat >= -90 &&
-      suppliedCoordinates.lat <= 90 &&
-      suppliedCoordinates.lng >= -180 &&
-      suppliedCoordinates.lng <= 180;
-
-    if (!imageBase64 || !mimeType) {
-      sendEvent("error", { message: "Missing disaster image payload or MIME type." });
-      res.end();
-      return;
-    }
-
-    if (mimeType !== "image/jpeg" && mimeType !== "image/png") {
-      sendEvent("error", { message: "Only JPG and PNG disaster imagery are supported." });
-      res.end();
-      return;
-    }
-
-    const cleanBase64 = imageBase64.includes(",")
-      ? imageBase64.split(",")[1]
-      : imageBase64;
+    } = validatedInput;
+    const hasSuppliedCoords = Boolean(suppliedCoordinates);
 
     const ai = getAiClient();
     const imagePart = {
@@ -391,7 +172,7 @@ Extract factual visual evidence visible in the image (waterlines, structural col
           },
         },
       },
-      sessionModels
+      { sessionModels }
     );
 
     const agent1Data = parseJsonSafely<ImageAnalysisOut>(
@@ -540,7 +321,7 @@ Each domain needs severityScore (0-100), riskLevel ("High", "Medium", or "Low"),
           },
         },
       },
-      sessionModels
+      { sessionModels }
     );
 
     const agent2Data = parseJsonSafely<DamageAssessmentOut>(
@@ -716,7 +497,7 @@ Generate a tactical sector map layout for OpenStreetMap:
           },
         },
       },
-      sessionModels
+      { sessionModels }
     );
 
     const agent3Data = parseJsonSafely<GeoOut>(
@@ -876,7 +657,7 @@ Determine overallRisk ("High", "Medium", or "Low"), overallSeverityIndex (0-100)
           },
         },
       },
-      sessionModels
+      { sessionModels }
     );
 
     const agent4Data = parseJsonSafely<PriorityOut>(
@@ -988,7 +769,7 @@ Produce:
           },
         },
       },
-      sessionModels
+      { sessionModels }
     );
 
     const agent5Data = parseJsonSafely<ResponseOut>(
@@ -1047,7 +828,7 @@ Produce:
       incidentCode: `INC-2026-${Math.floor(100 + Math.random() * 899)}`,
       isDemo: false,
       analyzedAt: new Date().toISOString(),
-      imageUrl: previewDataUrl || "",
+      imageUrl: safePreviewDataUrl,
       imageSourceLabel: fileName ? `Live Analysis · ${fileName}` : "Live Analysis · Uploaded Frame",
       disasterType: agent1Data.disasterType,
       overallRisk: normalizeRisk(agent4Data.overallRisk),

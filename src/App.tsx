@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import {
   Activity,
   Bot,
@@ -105,6 +105,19 @@ export default function App() {
   const [liveAgents, setLiveAgents] = useState<AgentExecution[]>(INITIAL_LIVE_AGENTS);
   const [analysisError, setAnalysisError] = useState<string | null>(null);
   const [downloadedFlash, setDownloadedFlash] = useState(false);
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== "Escape") return;
+      if (uploadModalOpen && !isAnalyzing) {
+        setUploadModalOpen(false);
+      } else if (mobileMenuOpen) {
+        setMobileMenuOpen(false);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [uploadModalOpen, isAnalyzing, mobileMenuOpen]);
 
   const activeAssessment = useMemo(
     () => incidents.find((inc) => inc.id === activeId) || incidents[0],
@@ -303,6 +316,7 @@ export default function App() {
             <button
               key={item.id}
               type="button"
+              aria-current={active ? "page" : undefined}
               onClick={() => {
                 setActiveTab(item.id);
                 setMobileMenuOpen(false);
@@ -490,6 +504,7 @@ export default function App() {
                 <button
                   key={item.id}
                   type="button"
+                  aria-current={activeTab === item.id ? "page" : undefined}
                   onClick={() => setActiveTab(item.id)}
                   className={`whitespace-nowrap shrink-0 py-1 transition-colors border-b-2 ${
                     activeTab === item.id
